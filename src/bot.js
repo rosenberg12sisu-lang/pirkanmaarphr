@@ -15,7 +15,7 @@ const {
   TextInputBuilder,
   TextInputStyle
 } = require('discord.js');
-const { mem, auditLog, saveBotConfig, getAllStaff, updateStaffAccount } = require('./db');
+const { mem, auditLog, saveBotConfig, getAllStaff, updateStaffAccount, insertShift, updateShift, insertAbsence, updateAbsence } = require('./db');
 const {
   IDS,
   TICKET_TOPICS,
@@ -302,6 +302,31 @@ async function setRole(discordId, roleId, mode) {
   return true;
 }
 
+async function timeoutMember(discordId, ms, reason) {
+  const guild = await getTargetGuild();
+  if (!guild || !discordId) return false;
+  const member = await guild.members.fetch(String(discordId)).catch(() => null);
+  if (!member) return false;
+  await member.timeout(Number(ms) || 3600000, String(reason || 'Tarkastus')).catch(() => {});
+  return true;
+}
+
+async function kickMember(discordId, reason) {
+  const guild = await getTargetGuild();
+  if (!guild || !discordId) return false;
+  const member = await guild.members.fetch(String(discordId)).catch(() => null);
+  if (!member) return false;
+  await member.kick(String(reason || 'Poistettu')).catch(() => {});
+  return true;
+}
+
+async function banMember(discordId, reason) {
+  const guild = await getTargetGuild();
+  if (!guild || !discordId) return false;
+  await guild.members.ban(String(discordId), { reason: String(reason || 'Esto') }).catch(() => {});
+  return true;
+}
+
 async function syncExpRoles(account) {
   const guild = await getTargetGuild();
   if (!guild || !account?.discord_id) return;
@@ -512,11 +537,14 @@ async function startBot() {
       const autoRoleId = IDS.roles.autorole;
       if (autoRoleId) await member.roles.add(autoRoleId).catch(() => {});
 
-      const now = Date.now();
-      recentJoinTimestamps.push(now);
-      while (recentJoinTimestamps.length && now - recentJoinTimestamps[0] > 15000) recentJoinTimestamps.shift();
-      if (recentJoinTimestamps.length >= 8 && !botState.raidLock) {
-        await setRaidLock(true, 'Massaliittyminen havaittu');
+      const wlUsers = new Set(mem.settings.raid_whitelist?.users || []);
+      if (!wlUsers.has(member.id)) {
+        const now = Date.now();
+        recentJoinTimestamps.push(now);
+        while (recentJoinTimestamps.length && now - recentJoinTimestamps[0] > 15000) recentJoinTimestamps.shift();
+        if (recentJoinTimestamps.length >= 8 && !botState.raidLock) {
+          await setRaidLock(true, 'Massaliittyminen havaittu');
+        }
       }
 
       const disabled = new Set(mem.settings.welcome_disabled || []);
@@ -546,12 +574,14 @@ async function startBot() {
     if (!msg.guild || msg.author.bot) return;
     const allowedRoleId = mem.settings.bot_config?.staff_access_role_id || IDS.roles.staffAccess;
     const isStaff = msg.member?.roles?.cache?.has(allowedRoleId);
+    const wl = mem.settings.raid_whitelist || {};
+    const isWhitelisted = (wl.users || []).includes(msg.author.id) || (wl.channels || []).includes(msg.channel.id);
 
     const now = Date.now();
     const arr = (recentMessagesByUser.get(msg.author.id) || []).filter((t) => now - t < 10000);
     arr.push(now);
     recentMessagesByUser.set(msg.author.id, arr);
-    if (arr.length >= 6 && !isStaff) {
+    if (arr.length >= 6 && !isStaff && !isWhitelisted) {
       await msg.delete().catch(() => {});
       pushBotLog(`Spammi estetty kayttajalta ${msg.author.id}`);
       return;
@@ -561,8 +591,7 @@ async function startBot() {
     if (!isStaff) return;
 
     const cmd = msg.content.split(/\s+/)[0].toLowerCase();
-    if (cmd === '!info') await syncLiveShiftEmbed(false);
-    if (cmd === '!vuoro') await syncLiveShiftEmbed(false);
+    if (cmd === '!info' || cmd === '!vuoro') await syncLiveShiftEmbed(false);
   });
 
   client.on('interactionCreate', async (interaction) => {
@@ -586,14 +615,17 @@ async function startBot() {
         const sub = interaction.options.getSubcommand();
         if (sub === 'aloita') {
           const area = interaction.options.getString('vastuualue') || 'Paivystys';
-          mem.shifts.unshift({
+          await insertShift({
             id: crypto.randomUUID(),
+            user_id: interaction.user.id,
             username: interaction.user.username,
             role: 'Henkilokunta',
             discord_id: interaction.user.id,
             status: 'active',
             responsibility: area,
-            started_at: new Date().toISOString()
+            contact_method: 'Tiketti',
+            started_at: new Date().toISOString(),
+            ended_at: null
           });
           await setRole(interaction.user.id, IDS.roles.onDuty, 'add');
           await syncLiveShiftEmbed(false);
@@ -602,20 +634,20 @@ async function startBot() {
           const mins = interaction.options.getInteger('arvio_min') || 15;
           const sh = mem.shifts.find((s) => s.discord_id === interaction.user.id && !s.ended_at);
           if (sh) {
-            sh.status = sh.status === 'break' ? 'active' : 'break';
-            sh.break_until = sh.status === 'break' ? new Date(Date.now() + mins * 60000).toISOString() : null;
+            const nextStatus = sh.status === 'break' ? 'active' : 'break';
+            await updateShift(sh.id, { status: nextStatus, break_until: nextStatus === 'break' ? new Date(Date.now() + mins * 60000).toISOString() : null });
           }
           await syncLiveShiftEmbed(false);
           await interaction.reply({ content: `Vuoron tila: ${sh?.status || 'active'}.`, ephemeral: true });
         } else if (sub === 'erikoistehtava') {
           const reason = interaction.options.getString('syy');
           const sh = mem.shifts.find((s) => s.discord_id === interaction.user.id && !s.ended_at);
-          if (sh) { sh.status = 'special'; sh.responsibility = reason; }
+          if (sh) await updateShift(sh.id, { status: 'special', responsibility: reason });
           await syncLiveShiftEmbed(false);
           await interaction.reply({ content: 'Siirretty erikoistehtavaan.', ephemeral: true });
         } else if (sub === 'lopeta') {
           const sh = mem.shifts.find((s) => s.discord_id === interaction.user.id && !s.ended_at);
-          if (sh) { sh.ended_at = new Date().toISOString(); sh.status = 'ended'; }
+          if (sh) await updateShift(sh.id, { ended_at: new Date().toISOString(), status: 'ended' });
           await setRole(interaction.user.id, IDS.roles.onDuty, 'remove');
           mem.capsules.unshift({ id: crypto.randomUUID(), summary: `Vuoronvaihto: ${interaction.user.username}`, created_by: interaction.user.username, created_at: new Date().toISOString() });
           await syncLiveShiftEmbed(false);
@@ -628,8 +660,9 @@ async function startBot() {
       } else if (name === 'loa') {
         const sub = interaction.options.getSubcommand();
         if (sub === 'ilmoita') {
-          mem.absences.unshift({
+          await insertAbsence({
             id: crypto.randomUUID(),
+            user_id: interaction.user.id,
             username: interaction.user.username,
             discord_id: interaction.user.id,
             loa_type: interaction.options.getString('tyyppi'),
@@ -645,7 +678,7 @@ async function startBot() {
           await interaction.reply({ content: 'LOA kirjattu.', ephemeral: true });
         } else {
           const loa = mem.absences.find((a) => a.discord_id === interaction.user.id && a.status === 'active');
-          if (loa) loa.status = 'returned';
+          if (loa) await updateAbsence(loa.id, { status: 'returned' });
           await setRole(interaction.user.id, IDS.roles.loa, 'remove');
           await syncLiveShiftEmbed(false);
           await interaction.reply({ content: 'Palattu vahvuuteen.', ephemeral: true });
@@ -726,7 +759,7 @@ async function startBot() {
         await interaction.reply({ content: `Lipuke ${num} avattu.`, ephemeral: true });
       } else if (interaction.customId === 'prp_quick_status') {
         const sh = mem.shifts.find((s) => s.discord_id === interaction.user.id && !s.ended_at);
-        if (sh) sh.status = interaction.values[0];
+        if (sh) await updateShift(sh.id, { status: interaction.values[0] });
         await syncLiveShiftEmbed(false);
         await interaction.reply({ content: `Tila: ${interaction.values[0]}`, ephemeral: true });
       }
@@ -768,7 +801,7 @@ async function startBot() {
       const staff = await getAllStaff();
       const self = staff.find((s) => s.discord_id === interaction.user.id);
       if (interaction.customId === 'modal_loa_submit') {
-        mem.absences.unshift({ id: crypto.randomUUID(), username: interaction.user.username, discord_id: interaction.user.id, loa_type: interaction.fields.getTextInputValue('loa_type'), ends_at: interaction.fields.getTextInputValue('loa_ends'), status: 'active', created_at: new Date().toISOString() });
+        await insertAbsence({ id: crypto.randomUUID(), username: interaction.user.username, discord_id: interaction.user.id, loa_type: interaction.fields.getTextInputValue('loa_type'), ends_at: interaction.fields.getTextInputValue('loa_ends'), status: 'active', created_at: new Date().toISOString() });
         await setRole(interaction.user.id, IDS.roles.loa, 'add');
         await syncLiveShiftEmbed(false);
       } else if (interaction.customId === 'modal_bio_submit' && self) {
@@ -813,8 +846,12 @@ const botBridge = {
   syncLiveShiftEmbed,
   applyBotPresence,
   setRole,
+  timeoutMember,
+  kickMember,
+  banMember,
   syncExpRoles,
   publishTicketPanel,
+  getTicketPingMentions,
   closeTicketChannel,
   setRaidLock,
   lockChannel,
