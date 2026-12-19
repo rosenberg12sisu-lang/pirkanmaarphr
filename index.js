@@ -19,9 +19,11 @@ const {
   getUserBySessionToken,
   createStaffAccount,
   updateStaffAccount,
+  insertShift,
+  updateShift,
   CHECK_RULES_60
 } = require('./src/db');
-const { ROLE_RANKS, OFFICIAL_MESSAGES_300, WELCOME_MESSAGES_300 } = require('./src/config');
+const { IDS, ROLE_RANKS, OFFICIAL_MESSAGES_300, WELCOME_MESSAGES_300 } = require('./src/config');
 const { REMOTE_COMMANDS, executeRemoteCommand } = require('./src/remoteCommands');
 const { botState, botBridge, startBot, stopBot, restartBot, syncLiveShiftEmbed } = require('./src/bot');
 
@@ -170,7 +172,7 @@ app.post('/api/shifts/action', requireAuth, async (req, res) => {
 
   if (action === 'start') {
     if (!active) {
-      mem.shifts.unshift({
+      await insertShift({
         id: crypto.randomUUID(),
         user_id: user.id,
         username: user.username,
@@ -179,23 +181,32 @@ app.post('/api/shifts/action', requireAuth, async (req, res) => {
         status: 'active',
         responsibility: user.responsibility_area || 'Paivystys',
         contact_method: 'Tiketti',
-        started_at: new Date().toISOString()
+        break_until: null,
+        substitute_user: null,
+        started_at: new Date().toISOString(),
+        ended_at: null
       });
     }
-    if (user.discord_id) await botBridge.setRole(user.discord_id, process.env.DISCORD_ON_DUTY_ROLE_ID || '1582848159153913927', 'add');
+    if (user.discord_id) await botBridge.setRole(user.discord_id, IDS.roles.onDuty, 'add');
   } else if (action === 'break') {
     if (active) {
-      active.status = active.status === 'break' ? 'active' : 'break';
-      active.break_until = active.status === 'break' ? new Date(Date.now() + 15 * 60000).toISOString() : null;
+      const nextStatus = active.status === 'break' ? 'active' : 'break';
+      await updateShift(active.id, {
+        status: nextStatus,
+        break_until: nextStatus === 'break' ? new Date(Date.now() + 15 * 60000).toISOString() : null
+      });
     }
   } else if (action === 'end') {
     if (active) {
-      active.ended_at = new Date().toISOString();
-      active.status = 'ended';
       const mins = Math.max(1, Math.round((Date.now() - new Date(active.started_at).getTime()) / 60000));
-      await updateStaffAccount(user.username, { total_shift_minutes: (user.total_shift_minutes || 0) + mins });
+      const isNight = new Date().getHours() >= 23 || new Date().getHours() < 7;
+      await updateShift(active.id, { ended_at: new Date().toISOString(), status: 'ended' });
+      await updateStaffAccount(user.username, {
+        total_shift_minutes: (user.total_shift_minutes || 0) + mins,
+        night_shift_minutes: (user.night_shift_minutes || 0) + (isNight ? mins : 0)
+      });
     }
-    if (user.discord_id) await botBridge.setRole(user.discord_id, process.env.DISCORD_ON_DUTY_ROLE_ID || '1582848159153913927', 'remove');
+    if (user.discord_id) await botBridge.setRole(user.discord_id, IDS.roles.onDuty, 'remove');
   }
 
   await auditLog(user.username, 'shift_action', action);
