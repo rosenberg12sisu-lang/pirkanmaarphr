@@ -161,27 +161,75 @@ async function runSelectedRemoteCommand() {
   await executeRemoteCommand(command, params, false);
 }
 
+async function addCalendarEvent() {
+  const title = document.getElementById('calTitle').value.trim();
+  const room = document.getElementById('calRoom').value.trim();
+  const assignedUser = document.getElementById('calUser').value.trim();
+  if (!title) return;
+  await executeRemoteCommand('/kalenteri-lisaa', { title, room, assignedUser, eventType: 'vuoro' }, false);
+  document.getElementById('calTitle').value = '';
+}
+
+async function createCapsule() {
+  const officeNotes = document.getElementById('capsuleNote').value.trim();
+  await executeRemoteCommand('/aikakapseli-luo', { officeNotes }, false);
+  document.getElementById('capsuleNote').value = '';
+}
+
+async function ackCapsule(capsuleId) {
+  await executeRemoteCommand('/aikakapseli-kuittaa', { capsuleId }, false);
+}
+
+async function ackNotice(id) {
+  await fetch(`/api/notices/${encodeURIComponent(id)}/ack`, {
+    method: 'POST',
+    headers: authHeaders()
+  });
+  await refreshAll();
+}
+
+async function quickExp(cmd) {
+  const username = document.getElementById('expTargetUser').value.trim();
+  const amount = Number(document.getElementById('expAmount').value || 0);
+  if (!username || !amount) return;
+  await executeRemoteCommand(cmd, { username, amount, reason: 'Toimintakeskus' }, false);
+}
+
+async function exportAuditJson() {
+  const data = await executeRemoteCommand('/audit-vienti-json', { scope: 'all' }, false);
+  if (!data?.result?.exportData) return;
+  const blob = new Blob([JSON.stringify(data.result.exportData, null, 2)], { type: 'application/json' });
+  const url = URL.createObjectURL(blob);
+  const a = document.createElement('a');
+  a.href = url;
+  a.download = `pirkanmaa-audit-${Date.now()}.json`;
+  a.click();
+  URL.revokeObjectURL(url);
+}
+
 function renderData(d) {
   bootstrapData = d;
   document.getElementById('userBadge').textContent = `${d.user.username} (${d.user.role})`;
 
   document.getElementById('activeShiftsList').innerHTML = (d.shifts || []).length
-    ? d.shifts.map((s) => `<div class="list-item"><b>${esc(s.username)}</b> <span class="badge">${esc(s.status)}</span><div class="muted">${esc(s.role)} • ${esc(s.responsibility || '')}</div></div>`).join('')
+    ? d.shifts.map((s) => `<div class="list-item"><div><b>${esc(s.username)}</b> <span class="badge">${esc(s.status)}</span><div class="muted">${esc(s.role)} • ${esc(s.responsibility || '')}</div></div></div>`).join('')
     : '<div class="muted">Ei aktiivisia vuoroja.</div>';
 
   document.getElementById('absencesList').innerHTML = (d.absences || []).length
-    ? d.absences.map((a) => `<div class="list-item"><b>${esc(a.username)}</b> <span class="badge">${esc(a.loa_type)}</span><div class="muted">Päättyy: ${esc(a.ends_at)}</div></div>`).join('')
+    ? d.absences.map((a) => `<div class="list-item"><div><b>${esc(a.username)}</b> <span class="badge">${esc(a.loa_type)}</span><div class="muted">Päättyy: ${esc(a.ends_at)}</div></div></div>`).join('')
     : '<div class="muted">Ei aktiivisia LOA-jaksoja.</div>';
 
-  document.getElementById('activityList').innerHTML = (d.auditLogs || []).slice(0, 15).length
-    ? d.auditLogs.slice(0, 15).map((l) => `<div class="list-item"><span class="badge">${esc(l.action)}</span> <b>${esc(l.actor)}</b> ${esc(l.target || '')}</div>`).join('')
+  document.getElementById('calendarList').innerHTML = (d.calendar || []).slice(0, 8).map((e) => `<div class="list-item"><div><b>${esc(e.title)}</b> <span class="muted">${esc(e.room || '')} • ${esc(e.assigned_user || '')}</span></div></div>`).join('') || '<div class="muted">Ei kalenterimerkintöjä.</div>';
+
+  document.getElementById('activityList').innerHTML = (d.auditLogs || []).slice(0, 10).length
+    ? d.auditLogs.slice(0, 10).map((l) => `<div class="list-item"><div><span class="badge">${esc(l.action)}</span> <b>${esc(l.actor)}</b> ${esc(l.target || '')}</div></div>`).join('')
     : '<div class="muted">Ei tapahtumia.</div>';
 
   document.getElementById('ticketsList').innerHTML = (d.tickets || []).length
-    ? d.tickets.map((t) => `<div class="list-item"><b>${esc(t.ticket_number)}</b> <span class="badge">${esc(t.status)}</span> ${esc(t.category)} • Käsittelijä: ${esc(t.claimed_by || '-')}</div>`).join('')
+    ? d.tickets.map((t) => `<div class="list-item"><div><b>${esc(t.ticket_number)}</b> <span class="badge">${esc(t.status)}</span> ${esc(t.category)} • Käsittelijä: ${esc(t.claimed_by || '-')}</div></div>`).join('')
     : '<div class="muted">Ei lipukkeita.</div>';
 
-  document.getElementById('staffList').innerHTML = (d.staff || []).map((s) => `<div class="list-item"><b>${esc(s.username)}</b> <span class="badge">${esc(s.role)}</span> <span class="muted">Discord: ${esc(s.discord_id || '-')}</span></div>`).join('');
+  document.getElementById('staffList').innerHTML = (d.staff || []).map((s) => `<div class="list-item"><div><b>${esc(s.username)}</b> <span class="badge">${esc(s.role)}</span> <span class="muted">Discord: ${esc(s.discord_id || '-')}</span></div></div>`).join('');
 
   const bot = d.bot || {};
   const cfg = bot.config || {};
@@ -189,20 +237,32 @@ function renderData(d) {
   if (document.activeElement?.id !== 'cfgGuild') document.getElementById('cfgGuild').value = cfg.discord_guild_id || '';
   if (document.activeElement?.id !== 'cfgChannel') document.getElementById('cfgChannel').value = cfg.live_channel_id || '';
   if (document.activeElement?.id !== 'cfgAccessRole') document.getElementById('cfgAccessRole').value = cfg.staff_access_role_id || '';
-  document.getElementById('botLogs').innerHTML = (bot.logs || []).map((l) => `<div class="list-item">${esc(l)}</div>`).join('') || '<div class="muted">Ei lokirivejä.</div>';
+  document.getElementById('botLogs').innerHTML = (bot.logs || []).map((l) => `<div class="list-item"><div>${esc(l)}</div></div>`).join('') || '<div class="muted">Ei lokirivejä.</div>';
 
   renderRemoteList();
 
-  document.getElementById('capsulesList').innerHTML = (d.capsules || []).map((c) => `<div class="list-item"><b>${esc(c.created_by)}</b>: ${esc(c.summary)} ${c.acked_by ? `<span class="badge">Kuitannut: ${esc(c.acked_by)}</span>` : ''}</div>`).join('') || '<div class="muted">Ei aikakapseleita.</div>';
-  document.getElementById('noticesList').innerHTML = (d.notices || []).map((n) => `<div class="list-item"><b>${esc(n.title)}</b> — ${esc(n.body)} <span class="badge">Kuitattu: ${(n.acked_users || []).length}</span></div>`).join('');
-  document.getElementById('expList').innerHTML = (d.staff || []).map((s) => `<div class="list-item"><b>${esc(s.username)}</b>: Yhteisö ${s.community_xp} | Tiimi ${s.staff_xp}</div>`).join('');
+  document.getElementById('capsulesList').innerHTML = (d.capsules || []).map((c) => `
+    <div class="list-item">
+      <div><b>${esc(c.created_by)}</b>: ${esc(c.summary)} ${c.acked_by ? `<span class="badge">Kuitannut: ${esc(c.acked_by)}</span>` : ''}</div>
+      ${!c.acked_by ? `<button class="sm sec" onclick="ackCapsule('${esc(c.id)}')">Kuittaa</button>` : ''}
+    </div>
+  `).join('') || '<div class="muted">Ei aikakapseleita.</div>';
+
+  document.getElementById('noticesList').innerHTML = (d.notices || []).map((n) => `
+    <div class="list-item">
+      <div><b>${esc(n.title)}</b> — ${esc(n.body)} <span class="badge">Kuitattu: ${(n.acked_users || []).length}</span></div>
+      <button class="sm sec" onclick="ackNotice('${esc(n.id)}')">Kuittaa</button>
+    </div>
+  `).join('');
+
+  document.getElementById('expList').innerHTML = (d.staff || []).map((s) => `<div class="list-item"><div><b>${esc(s.username)}</b>: Yhteisö ${s.community_xp} | Tiimi ${s.staff_xp}</div></div>`).join('');
   document.getElementById('bankSummary').textContent = `Tervetuloviestejä: ${d.welcomeMessagesCount || 0} | Virallisia viestejä: ${d.officialMessagesCount || 0}`;
 
-  const remHtml = (d.checkReminders || []).map((r) => `<div class="list-item"><span class="badge">${esc(r.check_code)}</span> <b>${esc(r.target_username)}</b>: ${esc(r.message)}</div>`).join('');
-  const chkHtml = (d.checkRules || []).slice(0, 20).map((c) => `<div class="list-item"><b>${esc(c.code)}</b> — ${esc(c.title)}</div>`).join('');
+  const remHtml = (d.checkReminders || []).map((r) => `<div class="list-item"><div><span class="badge">${esc(r.check_code)}</span> <b>${esc(r.target_username)}</b>: ${esc(r.message)}</div></div>`).join('');
+  const chkHtml = (d.checkRules || []).slice(0, 20).map((c) => `<div class="list-item"><div><b>${esc(c.code)}</b> — ${esc(c.title)}</div></div>`).join('');
   document.getElementById('checksList').innerHTML = remHtml + chkHtml;
 
-  const audHtml = (d.auditLogs || []).slice(0, 30).map((a) => `<div class="list-item"><b>${esc(a.actor)}</b> ${esc(a.action)} ${esc(a.target || '')}</div>`).join('');
+  const audHtml = (d.auditLogs || []).slice(0, 30).map((a) => `<div class="list-item"><div><b>${esc(a.actor)}</b> ${esc(a.action)} ${esc(a.target || '')}</div></div>`).join('');
   document.getElementById('auditList').innerHTML = audHtml || '<div class="muted">Ei lokimerkintöjä.</div>';
 }
 
@@ -231,6 +291,12 @@ window.createStaff = createStaff;
 window.botControl = botControl;
 window.saveBotConfig = saveBotConfig;
 window.executeRemoteCommand = executeRemoteCommand;
+window.addCalendarEvent = addCalendarEvent;
+window.createCapsule = createCapsule;
+window.ackCapsule = ackCapsule;
+window.ackNotice = ackNotice;
+window.quickExp = quickExp;
+window.exportAuditJson = exportAuditJson;
 
 if (token) {
   document.getElementById('loginView').classList.add('hidden');
