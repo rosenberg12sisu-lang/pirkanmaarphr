@@ -3,16 +3,21 @@ const {
   mem,
   supabase,
   auditLog,
+  saveSetting,
+  saveBotConfig,
   getAllStaff,
   findStaffByUsername,
   updateStaffAccount,
+  insertShift,
+  updateShift,
+  insertAbsence,
+  updateAbsence,
   adjustExp,
   generatePin6,
   makePinRecord,
-  saveBotConfig,
   recordCheckReminder
 } = require('./db');
-const { IDS, TICKET_TOPICS, OFFICIAL_MESSAGES_300, CHECK_RULES_60 } = require('./config');
+const { IDS, OFFICIAL_MESSAGES_300, CHECK_RULES_60 } = require('./config');
 
 const REMOTE_COMMANDS = [
   // Ryhmä 1: Vuorot, Päivystys & Aikakapseli (1–10)
@@ -124,93 +129,114 @@ const REMOTE_COMMANDS = [
   { name: '/audit-vienti-json', group: 'Botti & Audit', minRank: 6, requiresConfirm: false, desc: 'Vie audit- ja tiimidatan JSON-muotoon.' }
 ];
 
+function isOwnerOrAdminAccount(acc) {
+  return Boolean(acc && (acc.role === 'Omistaja' || acc.role === 'Hallinto' || acc.rank_level >= 7));
+}
+
 async function executeRemoteCommand(commandName, params = {}, actor, botBridge) {
   const cmd = REMOTE_COMMANDS.find((c) => c.name === commandName);
-  if (!cmd) {
-    return { status: 404, body: { error: 'Tuntematon etäkomento.' } };
-  }
+  if (!cmd) return { status: 404, body: { error: 'Tuntematon etäkomento.' } };
+
   if (actor.rank_level < cmd.minRank) {
     await auditLog(actor.username, 'remote_command_denied', commandName, { rank: actor.rank_level, minRank: cmd.minRank });
     return { status: 403, body: { error: `Ei riittävää roolitasoa (vaaditaan taso ${cmd.minRank}).` } };
   }
+
   if (cmd.requiresConfirm && !params.confirmed) {
     return {
       status: 200,
-      body: {
-        needsConfirmation: true,
-        command: cmd.name,
-        warning: `Vahvista komento ${cmd.name}: ${cmd.desc}`
-      }
+      body: { needsConfirmation: true, command: cmd.name, warning: `Vahvista komento ${cmd.name}: ${cmd.desc}` }
     };
   }
 
-  let result = { ok: true, command: cmd.name };
+  const result = { ok: true, command: cmd.name };
+  const targetName = params.username || actor.username;
 
   if (commandName === '/etavuoro-aloita') {
-    const targetName = params.username || actor.username;
-    const shift = {
+    if (targetName !== actor.username && actor.rank_level < 5) {
+      return { status: 403, body: { error: 'Toisen vuoron aloitus vaatii tason 5+.' } };
+    }
+    const targetAcc = (await findStaffByUsername(targetName)) || actor;
+    const shift = await insertShift({
       id: crypto.randomUUID(),
-      user_id: actor.id,
-      username: targetName,
-      role: actor.role,
-      discord_id: params.discordId || actor.discord_id,
+      user_id: targetAcc.id,
+      username: targetAcc.username,
+      role: targetAcc.role,
+      discord_id: params.discordId || targetAcc.discord_id,
       status: 'active',
-      responsibility: params.responsibility || actor.responsibility_area || 'Päivystys',
+      responsibility: params.responsibility || targetAcc.responsibility_area || 'Päivystys',
       contact_method: params.contactMethod || 'Tiketti',
-      started_at: new Date().toISOString()
-    };
-    mem.shifts.unshift(shift);
-    if (supabase) await supabase.from('staff_shifts').insert(shift).catch(() => {});
+      break_until: null,
+      substitute_user: null,
+      started_at: new Date().toISOString(),
+      ended_at: null
+    });
     if (shift.discord_id && botBridge?.setRole) await botBridge.setRole(shift.discord_id, IDS.roles.onDuty, 'add');
     result.shift = shift;
   } else if (commandName === '/etavuoro-tauko') {
-    const targetName = params.username || actor.username;
-    const shift = mem.shifts.find((s) => s.username === targetName && !s.ended_at);
-    if (shift) {
-      shift.status = 'break';
-      shift.break_until = new Date(Date.now() + (Number(params.estimatedMinutes) || 15) * 60000).toISOString();
-    }
-    result.shift = shift || null;
+    const sh = mem.shifts.find((s) => s.username === targetName && !s.ended_at);
+    const mins = Math.max(1, Number(params.estimatedMinutes) || 15);
+    const updated = sh ? await updateShift(sh.id, { status: 'break', break_until: new Date(Date.now() + mins * 60000).toISOString() }) : null;
+    result.shift = updated;
   } else if (commandName === '/etavuoro-paluu') {
-    const targetName = params.username || actor.username;
-    const shift = mem.shifts.find((s) => s.username === targetName && !s.ended_at);
-    if (shift) {
-      shift.status = 'active';
-      shift.break_until = null;
-    }
-    result.shift = shift || null;
+    const sh = mem.shifts.find((s) => s.username === targetName && !s.ended_at);
+    const updated = sh ? await updateShift(sh.id, { status: 'active', break_until: null }) : null;
+    result.shift = updated;
   } else if (commandName === '/etavuoro-erikois') {
-    const targetName = params.username || actor.username;
-    const shift = mem.shifts.find((s) => s.username === targetName && !s.ended_at);
-    if (shift) {
-      shift.status = 'special';
-      shift.responsibility = params.reason || 'Erikoistehtävä';
-    }
-    result.shift = shift || null;
+    const sh = mem.shifts.find((s) => s.username === targetName && !s.ended_at);
+    const updated = sh ? await updateShift(sh.id, { status: 'special', responsibility: params.reason || 'Erikoistehtävä' }) : null;
+    result.shift = updated;
   } else if (commandName === '/etavuoro-lopeta') {
-    const targetName = params.username || actor.username;
-    const shift = mem.shifts.find((s) => s.username === targetName && !s.ended_at);
-    if (shift) {
-      shift.ended_at = new Date().toISOString();
-      shift.status = 'ended';
-      const mins = Math.max(1, Math.round((Date.now() - new Date(shift.started_at).getTime()) / 60000));
+    if (targetName !== actor.username && actor.rank_level < 5) {
+      return { status: 403, body: { error: 'Toisen vuoron lopetus vaatii tason 5+.' } };
+    }
+    const sh = mem.shifts.find((s) => s.username === targetName && !s.ended_at);
+    if (sh) {
+      const mins = Math.max(1, Math.round((Date.now() - new Date(sh.started_at).getTime()) / 60000));
+      const isNight = new Date().getHours() >= 23 || new Date().getHours() < 7;
+      await updateShift(sh.id, { ended_at: new Date().toISOString(), status: 'ended' });
       const acc = await findStaffByUsername(targetName);
       if (acc) {
-        const isNight = new Date().getHours() >= 23 || new Date().getHours() < 7;
         await updateStaffAccount(targetName, {
           total_shift_minutes: (acc.total_shift_minutes || 0) + mins,
           night_shift_minutes: (acc.night_shift_minutes || 0) + (isNight ? mins : 0)
         });
       }
-      if (shift.discord_id && botBridge?.setRole) await botBridge.setRole(shift.discord_id, IDS.roles.onDuty, 'remove');
+      if (sh.discord_id && botBridge?.setRole) await botBridge.setRole(sh.discord_id, IDS.roles.onDuty, 'remove');
       result.minutes = mins;
     }
+  } else if (commandName === '/etavuoro-maaraa') {
+    const loaOverlap = mem.absences.find((a) => a.status === 'active' && a.username === params.targetUser);
+    if (loaOverlap) {
+      return { status: 409, body: { error: `Kohde ${params.targetUser} on LOA-tilassa — määrätty vuoro estetty.` } };
+    }
+    const ev = {
+      id: crypto.randomUUID(),
+      title: `Määrätty vuoro: ${params.responsibility || 'Päivystys'}`,
+      event_type: 'assigned_shift',
+      room: params.instructions || '',
+      starts_at: params.startsAt || new Date().toISOString(),
+      assigned_user: params.targetUser,
+      created_by: actor.username,
+      created_at: new Date().toISOString()
+    };
+    mem.calendar.unshift(ev);
+    if (supabase) await supabase.from('calendar_events').insert(ev).catch(() => {});
+    result.event = ev;
+  } else if (commandName === '/etavuoro-tuuraaja') {
+    const sh = mem.shifts.find((s) => s.id === params.shiftId && !s.ended_at) || mem.shifts.find((s) => !s.ended_at);
+    if (sh) await updateShift(sh.id, { substitute_user: params.substituteUser || '' });
+    result.shift = sh || null;
+  } else if (commandName === '/etavuoro-embed-paivita' && botBridge?.syncLiveShiftEmbed) {
+    result.messageId = await botBridge.syncLiveShiftEmbed(Boolean(params.forceNewMessage));
   } else if (commandName === '/aikakapseli-luo') {
     const capsule = {
       id: crypto.randomUUID(),
-      summary: `Avoimet lipukkeet: ${mem.tickets.filter((t) => t.status === 'open').length}, Aktiiviset vuorot: ${mem.shifts.filter((s) => !s.ended_at).length}`,
+      summary: `Avoimet lipukkeet: ${mem.tickets.filter((t) => t.status === 'open').length}, Vuorossa: ${mem.shifts.filter((s) => !s.ended_at).length}`,
       office_notes: params.officeNotes || '',
       created_by: actor.username,
+      acked_by: null,
+      acked_at: null,
       created_at: new Date().toISOString()
     };
     mem.capsules.unshift(capsule);
@@ -221,10 +247,11 @@ async function executeRemoteCommand(commandName, params = {}, actor, botBridge) 
     if (cap) {
       cap.acked_by = actor.username;
       cap.acked_at = new Date().toISOString();
+      if (supabase) await supabase.from('shift_capsules').update({ acked_by: cap.acked_by, acked_at: cap.acked_at }).eq('id', cap.id).catch(() => {});
     }
     result.capsule = cap || null;
   } else if (commandName === '/loa-ilmoita') {
-    const loa = {
+    const loa = await insertAbsence({
       id: crypto.randomUUID(),
       user_id: actor.id,
       username: actor.username,
@@ -233,23 +260,34 @@ async function executeRemoteCommand(commandName, params = {}, actor, botBridge) 
       ends_at: params.endsAt || '',
       substitute_user: params.substituteUser || '',
       reason: params.reason || '',
+      approved_by: null,
       status: 'active',
       created_at: new Date().toISOString()
-    };
-    mem.absences.unshift(loa);
-    if (supabase) await supabase.from('staff_absences').insert(loa).catch(() => {});
+    });
     if (actor.discord_id && botBridge?.setRole) {
       await botBridge.setRole(actor.discord_id, IDS.roles.loa, 'add');
       await botBridge.setRole(actor.discord_id, IDS.roles.onDuty, 'remove');
     }
     result.loa = loa;
   } else if (commandName === '/loa-paluu') {
-    const loa = mem.absences.find((a) => a.status === 'active' && (!params.loaId || a.id === params.loaId));
-    if (loa) loa.status = 'returned';
+    const loa = mem.absences.find((a) => a.status === 'active' && (!params.loaId || a.id === params.loaId || a.username === actor.username));
+    if (loa) await updateAbsence(loa.id, { status: 'returned' });
     if (actor.discord_id && botBridge?.setRole) await botBridge.setRole(actor.discord_id, IDS.roles.loa, 'remove');
     result.loa = loa || null;
+  } else if (commandName === '/loa-jatka') {
+    const loa = mem.absences.find((a) => a.status === 'active' && (!params.loaId || a.id === params.loaId));
+    if (loa) await updateAbsence(loa.id, { ends_at: params.newEndsAt || loa.ends_at, reason: params.reason || loa.reason });
+    result.loa = loa || null;
+  } else if (commandName === '/loa-hyvaksy') {
+    const loa = mem.absences.find((a) => a.id === params.loaId) || mem.absences.find((a) => a.status === 'active');
+    if (loa) await updateAbsence(loa.id, { approved_by: `${actor.username} (${params.decision || 'Hyvaksytty'})` });
+    result.loa = loa || null;
+  } else if (commandName === '/loa-rooli-sync' && botBridge?.setRole) {
+    const activeSet = new Set(mem.absences.filter((a) => a.status === 'active').map((a) => a.discord_id).filter(Boolean));
+    for (const did of activeSet) await botBridge.setRole(did, IDS.roles.loa, 'add');
+    result.syncedCount = activeSet.size;
   } else if (commandName === '/kalenteri-lisaa') {
-    const overlap = mem.absences.find((a) => a.status === 'active' && a.username === params.assignedUser);
+    const onLoa = mem.absences.some((a) => a.status === 'active' && a.username === params.assignedUser);
     const ev = {
       id: crypto.randomUUID(),
       title: params.title || 'Tapahtuma',
@@ -263,7 +301,22 @@ async function executeRemoteCommand(commandName, params = {}, actor, botBridge) 
     mem.calendar.unshift(ev);
     if (supabase) await supabase.from('calendar_events').insert(ev).catch(() => {});
     result.event = ev;
-    result.loaWarning = overlap ? `Varoitus: ${params.assignedUser} on LOA-tilassa.` : null;
+    result.loaWarning = onLoa ? `Varoitus: ${params.assignedUser} on LOA-tilassa.` : null;
+  } else if (commandName === '/kalenteri-poista') {
+    const idx = mem.calendar.findIndex((e) => e.id === params.eventId);
+    if (idx !== -1) {
+      const [removed] = mem.calendar.splice(idx, 1);
+      if (supabase) await supabase.from('calendar_events').delete().eq('id', removed.id).catch(() => {});
+      result.removed = removed;
+    }
+  } else if (commandName === '/kalenteri-peittoanalyysi') {
+    const hours = Math.min(72, Math.max(1, Number(params.hoursAhead) || 24));
+    const activeNow = mem.shifts.filter((s) => !s.ended_at && s.status === 'active').length;
+    result.coverage = Array.from({ length: hours }, (_, h) => ({
+      hourOffset: h,
+      activeShifts: activeNow,
+      deficit: Math.max(0, 2 - activeNow)
+    }));
   } else if (commandName === '/aikataulu-aseta') {
     await updateStaffAccount(actor.username, {
       allow_ticket_ping: params.allowPing !== false,
@@ -279,7 +332,7 @@ async function executeRemoteCommand(commandName, params = {}, actor, botBridge) 
     await updateStaffAccount(actor.username, { schedule_json: sched });
     result.focusMode = sched.focusMode;
   } else if (commandName === '/tiketti-paneeli-julkaise' && botBridge?.publishTicketPanel) {
-    result.panel = await botBridge.publishTicketPanel(params.channelId || IDS.channels.tuki);
+    result.panelMessageId = await botBridge.publishTicketPanel(params.channelId || IDS.channels.tuki);
   } else if (commandName === '/tiketti-ota') {
     const tk = mem.tickets.find((t) => t.ticket_number === params.ticketNumber);
     if (tk) tk.claimed_by = actor.username;
@@ -288,6 +341,10 @@ async function executeRemoteCommand(commandName, params = {}, actor, botBridge) 
     const tk = mem.tickets.find((t) => t.ticket_number === params.ticketNumber);
     if (tk) tk.routed_to = params.target;
     result.ticket = tk || null;
+  } else if (commandName === '/tiketti-lisatiedot') {
+    const log = { ticket_number: params.ticketNumber, action: 'waiting_info', actor: actor.username, details: { note: params.note || '' }, created_at: new Date().toISOString() };
+    mem.ticketLogs.unshift(log);
+    result.log = log;
   } else if (commandName === '/tiketti-sulje') {
     const tk = mem.tickets.find((t) => t.ticket_number === params.ticketNumber);
     if (tk) {
@@ -297,154 +354,72 @@ async function executeRemoteCommand(commandName, params = {}, actor, botBridge) 
       if (botBridge?.closeTicketChannel) await botBridge.closeTicketChannel(tk);
     }
     result.ticket = tk || null;
+  } else if (commandName === '/tiketti-pingaa-vuorossa' && botBridge?.getTicketPingMentions) {
+    result.mentions = await botBridge.getTicketPingMentions(params.topicKey || 'yleinen');
+  } else if (commandName === '/tiketti-sla-tarkista') {
+    const open = mem.tickets.filter((t) => t.status === 'open');
+    result.openCount = open.length;
+    result.overdue = open.filter((t) => Date.now() - new Date(t.created_at).getTime() > 3600000).map((t) => t.ticket_number);
+  } else if (commandName === '/hakemus-hyvaksy' || commandName === '/hakemus-hylkaa' || commandName === '/perehdytys-etene') {
+    const appRow = mem.applications.find((a) => a.id === params.appId);
+    if (appRow) {
+      if (commandName === '/hakemus-hyvaksy') { appRow.status = 'approved'; appRow.stage = 'Hyvaksytty'; appRow.mentor = params.mentor || ''; }
+      if (commandName === '/hakemus-hylkaa') { appRow.status = 'rejected'; appRow.note = params.reason || ''; }
+      if (commandName === '/perehdytys-etene') { appRow.stage = params.nextStage || 'Koejakso'; }
+      appRow.updated_at = new Date().toISOString();
+    }
+    result.application = appRow || null;
+  } else if (commandName.startsWith('/tarkastus-kirjaa-') || commandName === '/tarkastus-tauko-1h' || commandName === '/tarkastus-poisto-palvelimelta' || commandName === '/tarkastus-esto-2pv' || commandName === '/tarkastus-kriittinen-nollaus' || commandName === '/tarkastus-nollaa-merkinnat') {
+    const targetAcc = await findStaffByUsername(params.username || '');
+    if (targetAcc && isOwnerOrAdminAccount(targetAcc)) {
+      const rem = recordCheckReminder('CHK-6.3', targetAcc.username, `Muistutus: Omistaja/Hallinto-tilille ei tehdä automaattista rangaistusta (${commandName}).`);
+      result.exemptReminder = rem;
+    } else if (commandName === '/tarkastus-kriittinen-nollaus') {
+      await adjustExp({ username: params.username, discordId: params.discordId, pool: 'both', delta: 0, reason: params.reason || 'Kriittinen nollaus', actorRole: actor.role, actorRank: actor.rank_level, setZero: true });
+      if (botBridge?.banMember) await botBridge.banMember(params.discordId, params.reason || 'Pysyva esto');
+    } else if (commandName === '/tarkastus-poisto-palvelimelta' && botBridge?.kickMember) {
+      await botBridge.kickMember(params.discordId, params.reason || 'Poistettu');
+    } else if (commandName === '/tarkastus-tauko-1h' && botBridge?.timeoutMember) {
+      await botBridge.timeoutMember(params.discordId, 3600000, params.reason || '1h tauko');
+    } else if (commandName === '/tarkastus-nollaa-merkinnat') {
+      result.clearedFor = params.username || params.discordId || 'all';
+    } else {
+      result.recorded = recordCheckReminder('CHK-3.1', params.username || params.discordId || 'unknown', params.reason || commandName);
+    }
+  } else if (commandName === '/tarkastussaanto-laheta' && botBridge?.sendChannelNotice) {
+    const rule = CHECK_RULES_60.find((r) => r.code === params.ruleCode) || CHECK_RULES_60[0];
+    await botBridge.sendChannelNotice(params.channelId || IDS.channels.ilmoitukset, rule.code, rule.title);
+    result.rule = rule;
   } else if (commandName === '/tarkastus-60-ajastettu') {
     const staff = await getAllStaff();
-    const reminders = [];
-    for (const s of staff) {
-      if (s.role === 'Omistaja' || s.role === 'Hallinto' || s.rank_level >= 7) {
-        reminders.push(recordCheckReminder(CHECK_RULES_60[19].code, s.username, 'Muistutus: tarkista oma aikataulu ja tila (ei automaattista rangaistusta).'));
-      }
-    }
+    const reminders = staff
+      .filter((s) => isOwnerOrAdminAccount(s))
+      .map((s) => recordCheckReminder('CHK-2.3', s.username, 'Muistutus: tarkista oma aikataulu ja tila (ei automaattista rangaistusta).'));
     result.checkedRules = CHECK_RULES_60.length;
     result.remindersCreated = reminders.length;
+  } else if (commandName === '/jasenkortti-lukitse') {
+    mem.settings.locked_cards[params.targetDiscordId] = { lockedBy: actor.username, at: Date.now() };
+    result.locked = true;
   } else if (commandName.startsWith('/exp-')) {
-    const pool = commandName.includes('yhteiso') ? 'community' : commandName.includes('tiimi') ? 'staff' : (params.pool || 'both');
-    const isSub = commandName.includes('vahenna');
-    const isZero = commandName.includes('nollaa');
-    const isBrake = commandName.includes('jarrujakso');
-    const delta = isZero ? 0 : (isSub ? -Math.abs(Number(params.amount) || 0) : Math.abs(Number(params.amount) || 0));
-    result.exp = await adjustExp({
-      username: params.username,
-      discordId: params.discordId,
-      pool,
-      delta,
-      reason: params.reason || '',
-      actorRole: actor.role,
-      actorRank: actor.rank_level,
-      setZero: isZero,
-      brakeHours: isBrake ? Number(params.hours) || 24 : 0
-    });
-    if (result.exp?.account?.discord_id && botBridge?.syncExpRoles) {
-      await botBridge.syncExpRoles(result.exp.account);
-    }
-  } else if (commandName === '/rooli-myonna' && botBridge?.setRole) {
-    if (params.roleId === IDS.roles.hallinto && actor.role !== 'Omistaja' && actor.role !== 'Hallinto') {
-      return { status: 403, body: { error: 'Vain Omistaja voi hallita Hallinto-roolia.' } };
-    }
-    await botBridge.setRole(params.discordId, params.roleId, 'add');
-  } else if (commandName === '/rooli-poista' && botBridge?.setRole) {
-    await botBridge.setRole(params.discordId, params.roleId, 'remove');
-  } else if (commandName === '/hallintorooli-hallitse' && botBridge?.setRole) {
-    if (actor.role !== 'Omistaja') return { status: 403, body: { error: 'Vain Omistaja voi hallita Hallinto-roolia.' } };
-    await botBridge.setRole(params.discordId, IDS.roles.hallinto, params.action === 'remove' ? 'remove' : 'add');
-  } else if (commandName === '/raid-lukitus-paalle' && botBridge?.setRaidLock) {
-    result.raid = await botBridge.setRaidLock(true, params.reason || 'Raid Lock');
-  } else if (commandName === '/raid-lukitus-pois' && botBridge?.setRaidLock) {
-    result.raid = await botBridge.setRaidLock(false, params.note || 'Purettu');
-  } else if (commandName === '/raid-kanava-lukitse' && botBridge?.lockChannel) {
-    await botBridge.lockChannel(params.channelId, true);
-  } else if (commandName === '/raid-kanava-avaa' && botBridge?.lockChannel) {
-    await botBridge.lockChannel(params.channelId, false);
-  } else if (commandName === '/raid-viestisiivous' && botBridge?.bulkPurge) {
-    result.deleted = await botBridge.bulkPurge(params.channelId, Math.min(100, Math.max(1, Number(params.count) || 10)));
-  } else if (commandName === '/toimisto-muistiinpano') {
-    if (params.promoteTo === 'task') {
-      const task = { id: crypto.randomUUID(), title: params.note || 'Tehtävä', assignee: actor.username, source: 'office', status: 'open', created_by: actor.username, created_at: new Date().toISOString() };
-      mem.tasks.unshift(task);
-      result.task = task;
-    } else if (params.promoteTo === 'capsule') {
-      const cap = { id: crypto.randomUUID(), summary: params.note || '', office_notes: params.note || '', created_by: actor.username, created_at: new Date().toISOString() };
-      mem.capsules.unshift(cap);
-      result.capsule = cap;
-    }
-  } else if (commandName === '/kriisitila-ilmoitus' || commandName === '/tiedote-kuittauspyynto') {
-    const notice = {
-      id: crypto.randomUUID(),
-      title: params.title || 'Tiedote',
-      body: params.guidance || params.body || '',
-      severity: commandName === '/kriisitila-ilmoitus' ? 'crisis' : (params.severity || 'info'),
-      acked_users: [],
-      created_by: actor.username,
-      created_at: new Date().toISOString()
-    };
-    mem.notices.unshift(notice);
-    if (supabase) await supabase.from('notices').insert(notice).catch(() => {});
-    if (botBridge?.sendChannelNotice) await botBridge.sendChannelNotice(IDS.channels.ilmoitukset, notice.title, notice.body);
-    result.notice = notice;
-  } else if (commandName === '/media-kortti-luo') {
-    const card = { id: crypto.randomUUID(), title: params.title || 'Tuotanto', stage: 'Idea', scheduled_at: params.scheduledAt || null, notes: params.notes || '', created_by: actor.username, created_at: new Date().toISOString() };
-    mem.media.unshift(card);
-    result.card = card;
-  } else if (commandName === '/media-hyvaksy') {
-    const card = mem.media.find((m) => m.id === params.mediaId);
-    if (card) { card.stage = params.status || 'Hyvaksytty'; card.approved_by = actor.username; }
-    result.card = card || null;
-  } else if (commandName === '/media-julkaise' && botBridge?.sendChannelNotice) {
-    const card = mem.media.find((m) => m.id === params.mediaId);
-    await botBridge.sendChannelNotice(params.channelId || IDS.channels.sneakpeak, card?.title || 'Media', card?.notes || '');
-  } else if (commandName === '/botti-kaynnista' && botBridge?.startBot) {
-    result.bot = await botBridge.startBot();
-  } else if (commandName === '/botti-uudelleenkaynnista' && botBridge?.restartBot) {
-    result.bot = await botBridge.restartBot();
-  } else if (commandName === '/botti-pysayta' && botBridge?.stopBot) {
-    result.bot = await botBridge.stopBot();
-  } else if (commandName === '/botti-status-teksti') {
-    await saveBotConfig({ custom_presence: String(params.customPresence || '') });
-    if (botBridge?.applyBotPresence) await botBridge.applyBotPresence();
-  } else if (commandName === '/kanava-laheta-tiedote' && botBridge?.sendChannelNotice) {
-    const ch = IDS.channels[params.channelKey] || IDS.channels.ilmoitukset;
-    await botBridge.sendChannelNotice(ch, params.title || 'Tiedote', params.body || '');
-  } else if (commandName === '/virallinen-viesti-300' && botBridge?.sendChannelNotice) {
-    const msg = OFFICIAL_MESSAGES_300.find((m) => m.id === Number(params.messageId)) || OFFICIAL_MESSAGES_300[0];
-    await botBridge.sendChannelNotice(params.targetChannelId || IDS.channels.ilmoitukset, `Viesti #${msg.id}`, msg.text);
-  } else if (commandName === '/tervetuloviesti-kytkin') {
-    const item = mem.settings.welcome_disabled || [];
-    const id = Number(params.welcomeId);
-    const nextDisabled = params.enabled ? item.filter((x) => x !== id) : Array.from(new Set([...item, id]));
-    mem.settings.welcome_disabled = nextDisabled;
-    result.disabledIds = nextDisabled;
-  } else if (commandName === '/yv-laheta-pin') {
-    const acc = await findStaffByUsername(params.username);
-    if (!acc) return { status: 404, body: { error: 'Tiliä ei löytynyt.' } };
-    const newPin = generatePin6();
-    const rec = makePinRecord(newPin);
-    await updateStaffAccount(acc.username, { ...rec, must_change_pin: true });
-    const dmStatus = botBridge?.sendRolePinDM ? await botBridge.sendRolePinDM(acc.discord_id, acc.username, newPin) : 'no_bot';
-    result.dmStatus = dmStatus;
-  } else if (commandName === '/tili-jaa-tai-poista') {
-    const action = params.action === 'revoke' ? 'revoked' : params.action === 'freeze' ? 'frozen' : 'active';
-    const updated = await updateStaffAccount(params.username, {
-      account_status: action,
-      is_active: action === 'active'
-    });
-    result.account = updated ? { username: updated.username, account_status: updated.account_status } : null;
-  } else if (commandName === '/audit-vienti-json') {
-    result.exportData = {
-      exportedAt: new Date().toISOString(),
-      scope: params.scope || 'all',
-      auditLogs: mem.auditLogs.slice(0, 200),
-      remoteLogs: mem.remoteLogs.slice(0, 200)
-    };
-  }
-
-  if (botBridge?.syncLiveShiftEmbed && (commandName.startsWith('/etavuoro') || commandName.startsWith('/loa'))) {
-    await botBridge.syncLiveShiftEmbed().catch(() => {});
-  }
-
-  const logEntry = {
-    command: commandName,
-    actor: actor.username,
-    rank_level: actor.rank_level,
-    params,
-    result,
-    created_at: new Date().toISOString()
-  };
-  mem.remoteLogs.unshift(logEntry);
-  if (mem.remoteLogs.length > 300) mem.remoteLogs.length = 300;
-  if (supabase) await supabase.from('remote_command_logs').insert(logEntry).catch(() => {});
-  await auditLog(actor.username, 'remote_command', commandName, { params });
-
-  return { status: 200, body: { ok: true, result } };
-}
-
-module.exports = { REMOTE_COMMANDS, executeRemoteCommand };
+    if (commandName === '/exp-tasoroolit-sync') {
+      const staff = await getAllStaff();
+      for (const s of staff) {
+        if (s.discord_id && botBridge?.syncExpRoles) await botBridge.syncExpRoles(s);
+      }
+      result.synced = staff.length;
+    } else {
+      const pool = commandName.includes('yhteiso') ? 'community' : commandName.includes('tiimi') ? 'staff' : (params.pool || 'both');
+      const isSub = commandName.includes('vahenna');
+      const isZero = commandName.includes('nollaa');
+      const isBrake = commandName.includes('jarrujakso');
+      const delta = isZero ? 0 : (isSub ? -Math.abs(Number(params.amount) || 0) : Math.abs(Number(params.amount) || 0));
+      result.exp = await adjustExp({
+        username: params.username,
+        discordId: params.discordId,
+        pool,
+        delta,
+        reason: params.reason || '',
+        actorRole: actor.role,
+        actorRank: actor.rank_level,
+        setZero: isZero,
+        brakeHours: isBrake ? Number(params.hours)
